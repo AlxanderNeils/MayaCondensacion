@@ -1,0 +1,426 @@
+# Rain/Condensation/Sweat Tool - lightweight UI for Maya
+# - Geometry instancing scatter on a mesh surface (fast-ish)
+# - Optional Arnold "wet look" shader helper
+#
+# Usage:
+# 1) Select ONE target mesh (transform). (You can also click "Use Selected")
+# 2) Pick method + type + params
+# 3) Click "Build / Update" to generate droplets group or assign wet shader
+#
+# Notes:
+# - Geometry method creates an instanced droplet shape and scatters instances.
+# - For very high counts, keep droplet display as Bounding Box or reduce viewport quality.
+
+import random
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+
+WIN = "AA_DropletTool_v1"
+
+def _warn(msg):
+    cmds.warning("[DropletTool] " + msg)
+
+def _info(msg):
+    print("[DropletTool] " + msg)
+
+def _get_shape(transform):
+    shapes = cmds.listRelatives(transform, s=True, ni=True, f=True) or []
+    for s in shapes:
+        if cmds.nodeType(s) == "mesh":
+            return s
+    return None
+
+def _get_dagpath(node):
+    sel = om.MSelectionList()
+    sel.add(node)
+    return sel.getDagPath(0)
+
+def _closest_point_and_normal(mesh_shape, world_point):
+    """
+    Returns (closestPoint MPoint, normal MVector) in WORLD space.
+    """
+    dag = _get_dagpath(mesh_shape)
+    fn = om.MFnMesh(dag)
+    p = om.MPoint(world_point[0], world_point[1], world_point[2])
+    cp, face_id = fn.getClosestPoint(p, space=om.MSpace.kWorld)
+    n = fn.getPolygonNormal(face_id, space=om.MSpace.kWorld)
+    n.normalize()
+    return cp, n
+
+def _random_point_in_bbox(bbox_min, bbox_max):
+    return (
+        random.uniform(bbox_min[0], bbox_max[0]),
+        random.uniform(bbox_min[1], bbox_max[1]),
+        random.uniform(bbox_min[2], bbox_max[2]),
+    )
+
+def _make_droplet_master(droplet_type, base_size, stretch, name="droplet_master"):
+    """
+    Creates a simple droplet master mesh.
+    - For condensation/sweat: near-sphere
+    - For rain: stretched along Y (or any axis later)
+    """
+    if cmds.objExists(name):
+        cmds.delete(name)
+
+    # Simple sphere as base
+    master = cmds.polySphere(r=base_size, sx=12, sy=12, n=name)[0]
+
+    # Shape adjustment by type
+    if droplet_type == "Rain":
+        # elongated drop
+        cmds.scale(1.0, max(1.0, stretch), 1.0, master, r=True)
+    elif droplet_type in ("Condensation", "Sweat"):
+        # slightly flattened/rounded
+        cmds.scale(1.0, max(0.6, 1.0/stretch if stretch > 0 else 1.0), 1.0, master, r=True)
+
+    cmds.makeIdentity(master, a=True, t=False, r=False, s=True, n=False)
+
+    # Smooth preview for nicer look
+    try:
+        cmds.setAttr(master + ".displaySmoothMesh", 2)
+        cmds.setAttr(master + ".smoothLevel", 1)
+    except:
+        pass
+
+    return master
+
+def _aim_matrix_from_normal(normal, gravity_dir=(0, -1, 0), align_to_normal=True):
+    """
+    Build a rotation matrix (as Euler) that aligns Y axis to normal (or gravity projection).
+    If align_to_normal is False, returns no rotation.
+    """
+    if not align_to_normal:
+        return (0.0, 0.0, 0.0)
+
+    n = om.MVector(normal.x, normal.y, normal.z)
+    n.normalize()
+
+    # Choose "up" axis for droplet local Y
+    up = n
+
+    # Choose a stable "forward" based on gravity_dir to avoid spinning
+    g = om.MVector(gravity_dir[0], gravity_dir[1], gravity_dir[2])
+    if g.length() < 1e-6:
+        g = om.MVector(0, -1, 0)
+    g.normalize()
+
+    # forward = gravity projected onto tangent plane
+    f = g - (g * up) * up
+    if f.length() < 1e-6:
+        # fallback axis if gravity almost parallel to normal
+        f = om.MVector(1, 0, 0) - (om.MVector(1, 0, 0) * up) * up
+    f.normalize()
+
+    # right = forward x up
+    r = f ^ up
+    r.normalize()
+
+    # Re-orthogonalize forward
+    f = up ^ r
+    f.normalize()
+
+    # Construct matrix columns (r, up, f)
+    m = om.MMatrix([
+        [r.x, r.y, r.z, 0.0],
+        [up.x, up.y, up.z, 0.0],
+        [f.x, f.y, f.z, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+
+    # Convert to Euler
+    tm = om.MTransformationMatrix(m)
+    e = tm.rotation(asQuaternion=False)
+    # Maya API returns radians; cmds wants degrees
+    return (om.MAngle(e.x).asDegrees(), om.MAngle(e.y).asDegrees(), om.MAngle(e.z).asDegrees())
+
+def _delete_existing(group_name):
+    if cmds.objExists(group_name):
+        cmds.delete(group_name)
+
+def scatter_droplets(target, droplet_type, count, base_size, size_rand,
+                     stretch, stretch_rand, seed, align_to_normal, gravity_y,
+                     group_name="droplets_GRP"):
+    """
+    Scatter instanced droplets across target mesh using closestPointOnMesh sampling from bbox.
+    """
+    shape = _get_shape(target)
+    if not shape:
+        _warn("Target has no mesh shape.")
+        return
+
+    random.seed(seed)
+
+    # Prepare group
+    _delete_existing(group_name)
+    grp = cmds.group(em=True, n=group_name)
+
+    # Get bbox in world space
+    bbox = cmds.exactWorldBoundingBox(target)
+    bbox_min = (bbox[0], bbox[1], bbox[2])
+    bbox_max = (bbox[3], bbox[4], bbox[5])
+
+    # Create master droplet
+    master = _make_droplet_master(droplet_type, base_size, stretch, name="droplet_master")
+    cmds.parent(master, grp)
+
+    # Instances parent
+    inst_grp = cmds.group(em=True, n="droplet_INST_GRP", p=grp)
+
+    gravity_dir = (0, gravity_y, 0)
+
+    # Scatter
+    for i in range(int(count)):
+        rp = _random_point_in_bbox(bbox_min, bbox_max)
+        cp, n = _closest_point_and_normal(shape, rp)
+
+        inst = cmds.instance(master, n="droplet_{:05d}".format(i))[0]
+        cmds.parent(inst, inst_grp)
+
+        # Position
+        cmds.xform(inst, ws=True, t=(cp.x, cp.y, cp.z))
+
+        # Rotation
+        rx, ry, rz = _aim_matrix_from_normal(n, gravity_dir=gravity_dir, align_to_normal=align_to_normal)
+        cmds.xform(inst, ws=True, ro=(rx, ry, rz))
+
+        # Random size
+        s = base_size * random.uniform(max(0.05, 1.0 - size_rand), 1.0 + size_rand)
+        # Random stretch (mostly for rain / streaky drops)
+        st = stretch * random.uniform(max(0.1, 1.0 - stretch_rand), 1.0 + stretch_rand)
+
+        if droplet_type == "Rain":
+            cmds.scale(s, s * st, s, inst, r=True)
+        else:
+            # condensation/sweat: gentler variation
+            cmds.scale(s, s, s, inst, r=True)
+
+    _info("Created {} droplets on {}".format(count, target))
+    return grp
+
+def create_or_assign_wet_shader(target, roughness=0.1, specular=1.0, bump_strength=0.3):
+    """
+    Creates a simple Arnold aiStandardSurface wet material and assigns it to the target.
+    """
+    # [No verificado] Arnold availability depends on plugin and renderer config.
+    # We'll attempt to create nodes; if missing, warn.
+    if not cmds.objExists(target):
+        _warn("Target not found.")
+        return
+
+    # Create shader
+    shader = "wet_aiStandardSurface"
+    sg = shader + "SG"
+
+    if not cmds.objExists(shader):
+        try:
+            shader = cmds.shadingNode("aiStandardSurface", asShader=True, n=shader)
+        except:
+            _warn("Couldn't create aiStandardSurface. Is Arnold loaded?")
+            return
+
+    if not cmds.objExists(sg):
+        sg = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, n=sg)
+        cmds.connectAttr(shader + ".outColor", sg + ".surfaceShader", f=True)
+
+    # Basic wet look
+    try:
+        cmds.setAttr(shader + ".specular", specular)
+        cmds.setAttr(shader + ".specularRoughness", roughness)
+    except:
+        _warn("Could not set some shader attrs (version mismatch).")
+
+    # Add procedural bump (noise -> aiBump2d)
+    noise = "wet_noise"
+    bump = "wet_bump2d"
+    if not cmds.objExists(noise):
+        try:
+            noise = cmds.shadingNode("noise", asTexture=True, n=noise)
+        except:
+            _warn("Couldn't create noise texture node.")
+            noise = None
+
+    if noise and not cmds.objExists(bump):
+        try:
+            bump = cmds.shadingNode("aiBump2d", asUtility=True, n=bump)
+            cmds.connectAttr(noise + ".outAlpha", bump + ".bumpValue", f=True)
+            cmds.connectAttr(bump + ".outValue", shader + ".normalCamera", f=True)
+            cmds.setAttr(bump + ".bumpHeight", bump_strength)
+        except:
+            _warn("Couldn't create/connect aiBump2d. Is Arnold loaded?")
+
+    # Assign to target
+    try:
+        cmds.sets(target, e=True, forceElement=sg)
+        _info("Assigned wet shader to {}".format(target))
+    except:
+        _warn("Failed to assign shader to selection.")
+
+# ---------------- UI ----------------
+
+def _ui_get():
+    return {
+        "target": cmds.textFieldButtonGrp("dt_target", q=True, text=True),
+        "method": cmds.optionMenu("dt_method", q=True, v=True),
+        "dtype": cmds.optionMenu("dt_dtype", q=True, v=True),
+        "count": cmds.intSliderGrp("dt_count", q=True, v=True),
+        "seed": cmds.intFieldGrp("dt_seed", q=True, value1=True),
+
+        "base_size": cmds.floatSliderGrp("dt_size", q=True, v=True),
+        "size_rand": cmds.floatSliderGrp("dt_sizeRand", q=True, v=True),
+
+        "stretch": cmds.floatSliderGrp("dt_stretch", q=True, v=True),
+        "stretch_rand": cmds.floatSliderGrp("dt_stretchRand", q=True, v=True),
+
+        "align": cmds.checkBox("dt_align", q=True, v=True),
+        "gravity_y": cmds.floatFieldGrp("dt_gravity", q=True, value1=True),
+
+        "wet_rough": cmds.floatSliderGrp("dt_wetRough", q=True, v=True),
+        "wet_spec": cmds.floatSliderGrp("dt_wetSpec", q=True, v=True),
+        "wet_bump": cmds.floatSliderGrp("dt_wetBump", q=True, v=True),
+    }
+
+def _ui_set_defaults_for_type(dtype):
+    # Presets that feel reasonable and stay lightweight in viewport
+    if dtype == "Rain":
+        cmds.intSliderGrp("dt_count", e=True, v=600)
+        cmds.floatSliderGrp("dt_size", e=True, v=0.03)
+        cmds.floatSliderGrp("dt_stretch", e=True, v=2.2)
+        cmds.floatSliderGrp("dt_sizeRand", e=True, v=0.6)
+        cmds.floatSliderGrp("dt_stretchRand", e=True, v=0.7)
+        cmds.floatFieldGrp("dt_gravity", e=True, value1=-1.0)
+    elif dtype == "Condensation":
+        cmds.intSliderGrp("dt_count", e=True, v=1500)
+        cmds.floatSliderGrp("dt_size", e=True, v=0.012)
+        cmds.floatSliderGrp("dt_stretch", e=True, v=1.0)
+        cmds.floatSliderGrp("dt_sizeRand", e=True, v=0.7)
+        cmds.floatSliderGrp("dt_stretchRand", e=True, v=0.2)
+        cmds.floatFieldGrp("dt_gravity", e=True, value1=-0.2)
+    elif dtype == "Sweat":
+        cmds.intSliderGrp("dt_count", e=True, v=900)
+        cmds.floatSliderGrp("dt_size", e=True, v=0.02)
+        cmds.floatSliderGrp("dt_stretch", e=True, v=1.2)
+        cmds.floatSliderGrp("dt_sizeRand", e=True, v=0.5)
+        cmds.floatSliderGrp("dt_stretchRand", e=True, v=0.3)
+        cmds.floatFieldGrp("dt_gravity", e=True, value1=-0.6)
+
+def _on_pick_target(*_):
+    sel = cmds.ls(sl=True, long=False) or []
+    if not sel:
+        _warn("Select a mesh transform first.")
+        return
+    target = sel[0]
+    cmds.textFieldButtonGrp("dt_target", e=True, text=target)
+
+def _on_type_change(*_):
+    dtype = cmds.optionMenu("dt_dtype", q=True, v=True)
+    _ui_set_defaults_for_type(dtype)
+
+def _on_build(*_):
+    ui = _ui_get()
+    target = ui["target"].strip()
+    if not target:
+        _warn("Pick a target mesh.")
+        return
+    if not cmds.objExists(target):
+        _warn("Target does not exist in scene.")
+        return
+
+    method = ui["method"]
+    dtype = ui["dtype"]
+
+    if method == "Geometry (Instances)":
+        scatter_droplets(
+            target=target,
+            droplet_type=dtype,
+            count=ui["count"],
+            base_size=ui["base_size"],
+            size_rand=ui["size_rand"],
+            stretch=ui["stretch"],
+            stretch_rand=ui["stretch_rand"],
+            seed=ui["seed"],
+            align_to_normal=ui["align"],
+            gravity_y=ui["gravity_y"],
+            group_name="droplets_GRP"
+        )
+    elif method == "Wet Shader (Arnold)":
+        create_or_assign_wet_shader(
+            target=target,
+            roughness=ui["wet_rough"],
+            specular=ui["wet_spec"],
+            bump_strength=ui["wet_bump"]
+        )
+    else:
+        _warn("Method not implemented.")
+
+def _on_delete(*_):
+    for n in ["droplets_GRP"]:
+        if cmds.objExists(n):
+            cmds.delete(n)
+    _info("Deleted droplets_GRP (if existed).")
+
+def show_ui():
+    if cmds.window(WIN, exists=True):
+        cmds.deleteUI(WIN)
+
+    cmds.window(WIN, title="Droplet Tool (Rain / Condensation / Sweat)", sizeable=False)
+    cmds.columnLayout(adj=True, rs=8, columnAlign="center")
+
+    cmds.frameLayout(label="Target", collapsable=False, mw=8, mh=8)
+    cmds.textFieldButtonGrp(
+        "dt_target",
+        label="Mesh",
+        buttonLabel="Use Selected",
+        text="",
+        bc=_on_pick_target
+    )
+    cmds.setParent("..")
+
+    cmds.frameLayout(label="Mode", collapsable=False, mw=8, mh=8)
+    cmds.rowColumnLayout(nc=2, cw=[(1, 180), (2, 180)])
+    cmds.text(l="Method")
+    cmds.optionMenu("dt_method")
+    cmds.menuItem(l="Geometry (Instances)")
+    cmds.menuItem(l="Wet Shader (Arnold)")
+    cmds.text(l="Droplet Type")
+    cmds.optionMenu("dt_dtype", cc=_on_type_change)
+    cmds.menuItem(l="Rain")
+    cmds.menuItem(l="Condensation")
+    cmds.menuItem(l="Sweat")
+    cmds.setParent("..")
+    cmds.setParent("..")
+
+    cmds.frameLayout(label="Geometry Settings (Instances)", collapsable=True, collapse=False, mw=8, mh=8)
+    cmds.intSliderGrp("dt_count", label="Count", field=True, min=10, max=5000, v=900)
+    cmds.intFieldGrp("dt_seed", label="Seed", value1=1)
+
+    cmds.floatSliderGrp("dt_size", label="Base Size", field=True, min=0.001, max=0.2, v=0.02)
+    cmds.floatSliderGrp("dt_sizeRand", label="Size Random", field=True, min=0.0, max=1.0, v=0.5)
+
+    cmds.floatSliderGrp("dt_stretch", label="Stretch", field=True, min=0.2, max=6.0, v=1.2)
+    cmds.floatSliderGrp("dt_stretchRand", label="Stretch Random", field=True, min=0.0, max=1.0, v=0.3)
+
+    cmds.checkBox("dt_align", label="Align to Surface Normal", v=True)
+    cmds.floatFieldGrp("dt_gravity", label="Gravity Y (for orientation)", value1=-0.6)
+
+    cmds.rowLayout(nc=3, cw3=(120, 120, 120))
+    cmds.button(l="Build / Update", c=_on_build)
+    cmds.button(l="Delete Droplets", c=_on_delete)
+    cmds.button(l="Randomize Seed", c=lambda *_: cmds.intFieldGrp("dt_seed", e=True, value1=random.randint(1, 999999)))
+    cmds.setParent("..")
+
+    cmds.setParent("..")
+
+    cmds.frameLayout(label="Wet Shader (Arnold) Settings", collapsable=True, collapse=True, mw=8, mh=8)
+    cmds.floatSliderGrp("dt_wetRough", label="Spec Roughness", field=True, min=0.0, max=1.0, v=0.12)
+    cmds.floatSliderGrp("dt_wetSpec", label="Specular", field=True, min=0.0, max=2.0, v=1.0)
+    cmds.floatSliderGrp("dt_wetBump", label="Bump Strength", field=True, min=0.0, max=2.0, v=0.35)
+    cmds.button(l="Assign Wet Shader", c=_on_build)
+    cmds.setParent("..")
+
+    # Apply defaults based on initial type
+    _ui_set_defaults_for_type("Sweat")
+
+    cmds.showWindow(WIN)
+
+show_ui()
